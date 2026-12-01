@@ -33,18 +33,19 @@ Before running this project, make sure you have installed:
    - Ensure your local MongoDB service is active on `mongodb://localhost:27017`.
    - The server will automatically create and connect to the `fisheries` database on startup.
 
-4. **Start the server**
-   ```bash
-   npm start
-   ```
-   *(Or run `node server.js` directly.)*
 
-5. **Setting up your token**
+4. **Setting up your token**
    - In the concole run:
    ```bash
    $env:GFW_API_TOKEN = "your-token"
    ```
   - Replace your-token with your working API token pasted from the GFW website. Leave the quotation marks.
+
+5. **Start the server**
+   ```bash
+   npm start
+   ```
+   *(Or run `node server.js` directly.)*
 
 6. **Open in your browser**
    - Visit **`http://localhost:3000`**
