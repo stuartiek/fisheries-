@@ -482,3 +482,14 @@ header nav a:hover {
 #vessel-search-status { margin: 6px 0 0; font-size: 0.85rem; }
 #log-filter-error:empty { display: none; }
 #vessel-tbody tr:has(td):hover { background: #2b312d; }
+
+/* Keep the calendar controls in the same style as the other filters */
+.log-filter-grid input[type=date] { width: 100%; min-width: 0; box-sizing: border-box; color-scheme: dark; }
+.log-filter-grid input[type=date]:disabled { opacity: 0.55; }
+
+/* Make the selected row and available date range easy to spot */
+.search-cancel[hidden] { display: none !important; }
+.search-cancel { padding: 9px 12px; }
+.log-date-range { font-size: 0.78rem; margin: 5px 0; color: #b8c7bf; }
+#vessel-tbody .locatable-row { cursor: pointer; }
+#vessel-tbody .selected-log-row, #vessel-tbody .selected-log-row:hover { background: #28473a; outline: 1px solid #34d399; outline-offset: -1px; }

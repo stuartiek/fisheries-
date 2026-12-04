@@ -97,6 +97,7 @@
                         </select>
 
                         <button type="submit" class="btn-primary">Load Area on Map</button>
+                        <button type="button" class="tab-btn search-cancel" id="cancel-area-search" hidden>Cancel search</button>
                     </form>
                 </div>
             </div>
@@ -248,6 +249,7 @@
                 <label for="vessel-query">Vessel name, IMO, or MMSI</label>
                 <input id="vessel-query" name="query" required>
                 <button type="submit" class="btn-primary">Search and add to log</button>
+                <button type="button" class="tab-btn search-cancel" id="cancel-vessel-search" hidden>Cancel search</button>
             </form>
             <p id="vessel-search-status" role="status" hidden></p>
 
@@ -267,7 +269,7 @@
                 <%# Filter the log without calling the API again %>
                 <details class="log-filters" open>
                     <summary>Filter activity log</summary>
-                    <form id="log-filter-form">
+                    <form id="log-filter-form" novalidate>
                         <div class="log-filter-grid">
                             <label>Vessel / MMSI / IMO<input name="query" placeholder="Any vessel"></label>
                             <label>Flag state<input name="flag" placeholder="e.g. GBR"></label>
@@ -275,10 +277,11 @@
                             <label>Gear type<input name="gear" placeholder="e.g. Trawlers"></label>
                             <label>Source<select name="source"><option value="">All sources</option><option value="Vessel search">Vessel search</option><option value="Area event">Area events</option></select></label>
                             <%# Leave either date open to include all dates on that side %>
-                            <div class="log-date-field"><label class="log-date-toggle"><input type="checkbox" id="log-from-mode" disabled> From date</label><select name="fromDate" id="log-from-date" aria-label="Earliest event date" disabled><option value="">All</option></select></div>
-                            <div class="log-date-field"><label class="log-date-toggle"><input type="checkbox" id="log-to-mode" disabled> To date</label><select name="toDate" id="log-to-date" aria-label="Latest event date" disabled><option value="">All</option></select></div>
+                            <div class="log-date-field"><label class="log-date-toggle"><input type="checkbox" id="log-from-mode" disabled> From date</label><input type="date" name="fromDate" id="log-from-date" aria-label="Earliest event date" disabled></div>
+                            <div class="log-date-field"><label class="log-date-toggle"><input type="checkbox" id="log-to-mode" disabled> To date</label><input type="date" name="toDate" id="log-to-date" aria-label="Latest event date" disabled></div>
                             <label>Maximum rows<select name="limit"><option value="">All</option><option>25</option><option>50</option><option>100</option></select></label>
                         </div>
+                        <p id="log-date-range" class="log-date-range" aria-live="polite">No dated records collected.</p>
                         <div class="log-actions"><button type="submit" class="btn-primary">Apply filters</button><button type="reset" class="tab-btn">Reset filters</button></div>
                     </form>
                 </details>

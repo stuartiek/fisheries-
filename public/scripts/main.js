@@ -4,10 +4,15 @@ const ActivityLog = (() => {
     const list = value => value == null ? [] : Array.isArray(value) ? value : [value];
     const clean = value => String(value ?? '').trim();
     const normal = value => clean(value).toLowerCase().replace(/[_-]+/g, ' ');
-    const show = value => clean(value) || '—';
+    const missing = value => /^(?:|[-—–]+|unknown|unk|n\/a|none|null|undefined|insufficient[ _-]+data|not[ _-]+available)$/i.test(clean(value));
+    const show = value => missing(value) ? '-' : clean(value);
+    // Only count specific fishing gear, not general vessel classifications
+    const gearTypes = new Set('TUNA_PURSE_SEINES DRIFTNETS TROLLERS SET_LONGLINES PURSE_SEINES POTS_AND_TRAPS DREDGE_FISHING SET_GILLNETS FIXED_GEAR TRAWLERS SEINERS OTHER_PURSE_SEINES OTHER_SEINES SQUID_JIGGER POLE_AND_LINE DRIFTING_LONGLINES'.split(' '));
+    const validGear = value => gearTypes.has(clean(value).toUpperCase().replace(/[ -]+/g, '_'));
+    const specificGear = value => [...new Set(clean(value).split(',').map(clean).filter(validGear).map(v => v.toUpperCase().replace(/[ -]+/g, '_')))].join(', ');
     // Read the vessel and gear labels that the API actually provides
     function labels(sources, keys) {
-        return [...new Set(sources.flatMap(source => keys.flatMap(key => list(source?.[key]).map(v => typeof v === 'object' ? v?.name || v?.value || v?.shiptype || v?.geartype : v))).map(clean).filter(Boolean))].join(', ');
+        return [...new Set(sources.flatMap(source => keys.flatMap(key => list(source?.[key]).map(v => typeof v === 'object' ? v?.name || v?.value || v?.shiptype || v?.geartype : v))).map(clean).filter(v => !missing(v)))].join(', ');
     }
     // Use real coordinates only when both values are supplied and valid
     function position(lat, lon) {
@@ -21,10 +26,12 @@ const ActivityLog = (() => {
             const identities = ais.length ? ais : list(entry.registryInfo);
             return identities.map(identity => {
                 const vesselId = identity.id || entry.id;
-                const registry = list(entry.registryInfo).find(info => info.ssvid === identity.ssvid) || {};
-                const combined = list(entry.combinedSourcesInfo).filter(info => !info.vesselId || info.vesselId === vesselId);
+                const registry = list(entry.registryInfo).find(info => String(info.ssvid) === String(identity.ssvid)) || {};
+                const allCombined = list(entry.combinedSourcesInfo);
+                const combined = allCombined.filter(info => !info.vesselId || info.vesselId === vesselId);
+                if (!combined.length && identities.length === 1 && allCombined.length === 1) combined.push(allCombined[0]);
                 const sources = [identity, registry, ...combined];
-                const row = { source: 'Vessel search', vesselId, name: identity.shipname || registry.shipname, mmsi: identity.ssvid || registry.ssvid, imo: identity.imo && identity.imo !== '0' ? identity.imo : registry.imo, flag: identity.flag || registry.flag, type: labels(sources, ['shiptype','shiptypes','shiptypesByYear','vesselType','vesselTypes']), gear: labels(sources, ['geartype','geartypes','geartypesByYear','gearType']) };
+                const row = { source: 'Vessel search', vesselId, name: identity.shipname || registry.shipname, mmsi: identity.ssvid || registry.ssvid, imo: identity.imo && identity.imo !== '0' ? identity.imo : registry.imo, flag: identity.flag || registry.flag, type: labels(sources, ['shiptype','shiptypes','shiptypesByYear','vesselType','vesselTypes']), gear: specificGear(labels(sources, ['geartype','geartypes','geartypesByYear','gearType','registryVesselClass'])) };
                 row.key = JSON.stringify([row.source, row.mmsi || row.imo || vesselId || row.name, row.flag]);
                 return row;
             });
@@ -35,13 +42,13 @@ const ActivityLog = (() => {
         if (events.length) return events.map(ev => {
             const v = ev.vessel || {};
             const hours = ev.start && ev.end ? (Date.parse(ev.end) - Date.parse(ev.start)) / 3600000 : NaN;
-            const row = { source, vesselId: v.id, name: v.name, mmsi: v.ssvid, imo: v.imo, flag: v.flag, type: v.type, gear: labels([v, ev], ['geartype', 'gearType', 'geartypes', 'gearTypes']), date: ev.start?.slice(0,10), event: `${ev.type || 'fishing'} (${ev.start?.slice(0,10) || 'unknown date'})`, hours: Number.isFinite(hours) && hours >= 0 ? hours.toFixed(2) : '', position: position(ev.position?.lat, ev.position?.lon ?? ev.position?.lng) };
+            const row = { source, vesselId: v.id, name: v.name, mmsi: v.ssvid, imo: v.imo, flag: v.flag, type: v.type, gear: specificGear(labels([v, ev], ['geartype', 'gearType', 'geartypes', 'gearTypes'])), date: ev.start?.slice(0,10), timestamp: ev.start, event: `${ev.type || 'fishing'} (${ev.start?.slice(0,10) || 'unknown date'})`, hours: Number.isFinite(hours) && hours >= 0 ? hours.toFixed(2) : '', position: position(ev.position?.lat, ev.position?.lon ?? ev.position?.lng) };
             row.key = JSON.stringify(['Fishing event', ev.id || [v.id || v.ssvid || v.name, ev.type, ev.start, ev.end, row.position]]);
             row.sources = [source];
             return row;
         });
         // Use grid cells when there are no individual vessel events
-        return records.map(cell => ({ source: 'Area grid', name: `Grid Cell (${cell.vesselIDs ?? 'unknown'} vessels)`, flag: cell.flag, gear: cell.geartype, date: cell.date?.slice(0,10), event: `Fishing (${cell.date || 'unknown date'})`, hours: clean(cell.hours) && Number.isFinite(Number(cell.hours)) ? Number(cell.hours).toFixed(2) : '', position: position(cell.lat, cell.lon), key: JSON.stringify(['Area grid', resolution, cell.lat, cell.lon, cell.date, cell.flag, cell.geartype, cell.hours, cell.vesselIDs]) }));
+        return records.map(cell => ({ source: 'Area grid', name: `Grid Cell (${cell.vesselIDs ?? 'unknown'} vessels)`, flag: cell.flag, gear: specificGear(cell.geartype), date: cell.date?.slice(0,10), event: `Fishing (${cell.date || 'unknown date'})`, hours: clean(cell.hours) && Number.isFinite(Number(cell.hours)) ? Number(cell.hours).toFixed(2) : '', position: position(cell.lat, cell.lon), key: JSON.stringify(['Area grid', resolution, cell.lat, cell.lon, cell.date, cell.flag, cell.geartype, cell.hours, cell.vesselIDs]) }));
     }
     // Keep records in a map so repeat searches do not create duplicates
     class Store {
@@ -61,6 +68,8 @@ const ActivityLog = (() => {
                 return (!filters.fromDate || row.date >= filters.fromDate) && (!filters.toDate || row.date <= filters.toDate);
             };
             const matches = [...this.records.values()].filter(row => dateMatches(row) && [row.name,row.mmsi,row.imo].some(value => contains(value, filters.query)) && contains(row.flag, filters.flag) && contains(row.type, filters.type) && contains(row.gear, filters.gear) && (!filters.source || (row.sources || [row.source]).includes(filters.source)));
+            // Put the newest events first and keep undated vessels at the bottom
+            matches.sort((a, b) => (Date.parse(b.timestamp || b.date) || -Infinity) - (Date.parse(a.timestamp || a.date) || -Infinity));
             const limit = Number(filters.limit);
             return { rows: limit > 0 ? matches.slice(0, limit) : matches, matched: matches.length, total: this.records.size };
         }
@@ -87,7 +96,7 @@ const ActivityLog = (() => {
             for (const id of ids) vessel.ids.add(id);
             for (const id of vessel.ids) aliases.set(id, vessel);
             for (const gear of clean(row.gear).split(',').map(clean).filter(Boolean)) {
-                if (!/^(unknown|unk|n\/a|—)$/i.test(gear)) vessel.gears.set(normal(gear), gear);
+                if (validGear(gear)) vessel.gears.set(normal(gear), gear);
             }
             vessels.set(vessel, vessel);
         }
@@ -179,6 +188,9 @@ function downloadCSV() {
 // Keep one collection of records from both vessel searches and area searches
 const activityLog = new ActivityLog.Store();
 let activeLogFilters = {};
+let selectedLogKey = null;
+let manualSearchController = null;
+let areaSearchController = null;
 let latestAreaGear = "—";
 
 
@@ -186,9 +198,9 @@ let latestAreaGear = "—";
 function updateDashboardStats() {
     const stats = ActivityLog.stats(activityLog.filter().rows);
     document.getElementById("kpi-vessels").textContent = stats.vesselCount;
-    document.getElementById("kpi-gear").textContent = stats.topGear || latestAreaGear;
+    document.getElementById("kpi-gear").textContent = stats.topGear || "-";
     // Count collected fishing events from both searches without counting duplicates
-    document.getElementById("kpi-hours").textContent = stats.hours === null ? "—" : `${stats.hours.toFixed(1)} hrs`;
+    document.getElementById("kpi-hours").textContent = stats.hours === null ? "-" : `${stats.hours.toFixed(1)} hrs`;
 }
 const logForm = document.getElementById("log-filter-form");
 
@@ -206,7 +218,16 @@ function renderActivityLog() {
             tr.appendChild(td);
         }
         // Only rows with real coordinates can move the map
-        if (row.position) tr.addEventListener("click", () => { if (map) { map.flyTo(row.position, 8); eventMarkers.get(row.key)?.openPopup(); } });
+        if (row.position) {
+            tr.classList.add("locatable-row");
+            tr.classList.toggle("selected-log-row", row.key === selectedLogKey);
+            tr.tabIndex = 0;
+            const select = () => selectLogRow(row, tr);
+            tr.addEventListener("click", select);
+            tr.addEventListener("keydown", event => {
+                if (event.key === "Enter" || event.key === " ") { event.preventDefault(); select(); }
+            });
+        }
         tbody.appendChild(tr);
     }
     // Show a message when there are no rows to display
@@ -219,33 +240,79 @@ function renderActivityLog() {
     document.getElementById("log-status").textContent = `${rows.length} shown of ${matched} matching / ${total} collected.`;
 }
 
-// Offer only dates that actually exist in the collected log
+// Scroll to the map and highlight the event that was selected
+function selectLogRow(row, tr) {
+    if (!map) return;
+    selectedLogKey = row.key;
+    document.querySelectorAll(".selected-log-row").forEach(el => el.classList.remove("selected-log-row"));
+    tr.classList.add("selected-log-row");
+    for (const [key, marker] of eventMarkers) marker.setStyle({ color: key === row.key ? "#34d399" : "#ffffff", weight: key === row.key ? 3 : 1.5 });
+    const marker = eventMarkers.get(row.key);
+    document.getElementById("map").scrollIntoView({ behavior: "smooth", block: "center" });
+    map.stop();
+    map.setView(row.position, Math.max(8, map.getZoom()));
+    if (marker) { marker.bringToFront(); marker.openPopup(); }
+    else L.popup().setLatLng(row.position).setContent(document.createTextNode(row.name || "Fishing activity")).openOn(map);
+}
+
+// Work out the available dates using the other selected filters
+function availableDateBounds() {
+    const filters = Object.fromEntries(new FormData(logForm));
+    delete filters.fromDate;
+    delete filters.toDate;
+    delete filters.limit;
+    const dates = activityLog.filter(filters).rows.map(row => row.date).filter(date => /^\d{4}-\d{2}-\d{2}$/.test(date || '')).sort();
+    return { min: dates[0] || '', max: dates.at(-1) || '' };
+}
+
+// Snap dates outside the available range to the nearest valid date
+function clampLogDate(input, side) {
+    if (input.disabled) return;
+    if (!input.value) input.value = side === 'from' ? input.min : input.max;
+    if (input.value < input.min) input.value = input.min;
+    if (input.value > input.max) input.value = input.max;
+}
+
+// Keep the calendar within the earliest and latest matching dates
 function syncDateOptions() {
-    const dates = [...new Set(activityLog.filter().rows.map(row => row.date).filter(date => /^\d{4}-\d{2}-\d{2}$/.test(date || '')))].sort();
+    const { min, max } = availableDateBounds();
+    const format = date => date.split('-').reverse().join('/');
+    document.getElementById('log-date-range').textContent = min ? `Available dates: ${format(min)} – ${format(max)}` : 'No dated records match these filters.';
     for (const side of ['from', 'to']) {
         const check = document.getElementById(`log-${side}-mode`);
-        const select = document.getElementById(`log-${side}-date`);
-        const previous = select.value;
-        check.disabled = !dates.length;
-        if (!dates.length) check.checked = false;
-        select.replaceChildren(new Option('All', ''));
-        for (const date of dates) select.add(new Option(date.split('-').reverse().join('/'), date));
-        select.disabled = !check.checked;
-        if (check.checked) select.value = dates.includes(previous) ? previous : dates[side === 'from' ? 0 : dates.length - 1];
+        const input = document.getElementById(`log-${side}-date`);
+        check.disabled = !min;
+        if (!min) check.checked = false;
+        input.min = min;
+        input.max = max;
+        input.disabled = !check.checked;
+        if (!check.checked) input.value = '';
+        else clampLogDate(input, side);
     }
 }
-// Turn each date filter on or off with its checkbox
+
+// Update the date range when the user changes the other filters
+logForm.addEventListener('input', event => {
+    if (['query', 'flag', 'type', 'gear', 'source'].includes(event.target.name)) syncDateOptions();
+});
+logForm.addEventListener('change', event => {
+    if (event.target.name === 'source') syncDateOptions();
+});
 for (const side of ['from', 'to']) {
     const check = document.getElementById(`log-${side}-mode`);
+    const input = document.getElementById(`log-${side}-date`);
     check.addEventListener('change', () => {
         if (!check.checked) delete activeLogFilters[`${side}Date`];
         renderActivityLog();
     });
+    input.addEventListener('change', () => clampLogDate(input, side));
+    input.addEventListener('blur', () => clampLogDate(input, side));
 }
 
 // Apply filters to the whole collection, not just the latest search
 logForm.addEventListener("submit", event => {
     event.preventDefault();
+    syncDateOptions();
     const filters = Object.fromEntries(new FormData(logForm));
     const error = document.getElementById("log-filter-error");
     // Keep the previous results if the dates are the wrong way round
@@ -265,12 +332,15 @@ logForm.addEventListener("reset", () => {
         document.getElementById(`log-${side}-mode`).checked = false;
     }
     document.getElementById("log-filter-error").textContent = "";
-    renderActivityLog();
+    queueMicrotask(renderActivityLog);
 });
 
 // Start a fresh collection only when the user confirms
 document.getElementById("clear-log").addEventListener("click", () => {
     if (confirm("Clear all collected activity log records?")) {
+        manualSearchController?.abort("cancelled");
+        areaSearchController?.abort("cancelled");
+        selectedLogKey = null;
         activityLog.clear();
         activeLogFilters = {};
         logForm.reset();
@@ -282,47 +352,93 @@ document.getElementById("clear-log").addEventListener("click", () => {
     }
 });
 
+// Cancel the active search without removing results already collected
+const cancelManual = document.getElementById('cancel-vessel-search');
+cancelManual.addEventListener('click', () => manualSearchController?.abort('cancelled'));
+const cancelArea = document.getElementById('cancel-area-search');
+cancelArea.addEventListener('click', () => areaSearchController?.abort('cancelled'));
+
 // Search for vessels and collect their fishing events
 document.getElementById("vessel-search-form")?.addEventListener("submit", async event => {
     event.preventDefault();
     const query = document.getElementById("vessel-query").value.trim();
     const status = document.getElementById("vessel-search-status");
     const button = event.currentTarget.querySelector("button[type=submit]");
+    if (manualSearchController) return;
     if (!query) { status.hidden = false; status.textContent = "Enter a vessel name, IMO or MMSI."; return; }
     // Stop the user sending another search while this one loads
     button.disabled = true;
+    cancelManual.hidden = false;
+    const controller = new AbortController();
+    manualSearchController = controller;
     status.hidden = true;
     const originalLabel = button.textContent;
     button.textContent = "Searching...";
     // Ask the server for matching vessel details
     try {
-        const params = new URLSearchParams({ query });
-        const response = await fetch(`/api/vessels/events?${params}`);
-        const data = await response.json();
-        if (!response.ok) throw new Error(data.error || "Search failed.");
-        // Keep identity details for vessels that have no returned events
-        const events = ActivityLog.area([], data.vesselEvents || [], "LOW", "Vessel search");
-        const identities = ActivityLog.vessels(data.entries || []);
-        const byId = new Map(identities.map(row => [row.vesselId, row]));
-        const byMmsi = new Map(identities.filter(row => row.mmsi).map(row => [String(row.mmsi), row]));
-        for (const row of events) {
-            const identity = byId.get(row.vesselId) || (row.mmsi && byMmsi.get(String(row.mmsi)));
-            if (identity) for (const field of ["name", "mmsi", "imo", "flag", "type", "gear"]) if (!row[field]) row[field] = identity[field];
+        const params = new URLSearchParams({ query, stream: '1' });
+        // Stop waiting if the server sends nothing for too long
+        let timer;
+        const resetTimer = () => { clearTimeout(timer); timer = setTimeout(() => controller.abort("timeout"), 90000); };
+        resetTimer();
+        let identities = [], eventCount = 0, failed = 0, done = false;
+        const eventIds = new Set(), eventMmsis = new Set();
+        try {
+            const response = await fetch(`/api/vessels/events?${params}`, { signal: controller.signal });
+            if (!response.ok) throw new Error((await response.json()).error || 'Search failed.');
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = '';
+            // Add each page to the log and map without waiting for the rest
+            function accept(data) {
+                if (controller.signal.aborted) return;
+                if (data.error) throw new Error(data.error);
+                if (data.entries) identities = ActivityLog.vessels(data.entries);
+                if (data.vesselEvents?.length) {
+                    const events = ActivityLog.area([], data.vesselEvents, 'LOW', 'Vessel search');
+                    const byId = new Map(identities.map(row => [row.vesselId, row]));
+                    const byMmsi = new Map(identities.filter(row => row.mmsi).map(row => [String(row.mmsi), row]));
+                    for (const row of events) {
+                        const identity = byId.get(row.vesselId) || byMmsi.get(String(row.mmsi));
+                        if (identity) for (const field of ['name','mmsi','imo','flag','type','gear']) if (!row[field]) row[field] = identity[field];
+                        if (row.vesselId) eventIds.add(row.vesselId);
+                        if (row.mmsi) eventMmsis.add(String(row.mmsi));
+                    }
+                    activityLog.add(events);
+                    plotEvents(events, eventCount === 0);
+                    eventCount += events.length;
+                    button.textContent = `Searching (${eventCount})...`;
+                    renderActivityLog();
+                    updateDashboardStats();
+                }
+                if (data.done) { done = true; failed = data.failedEventLookups || 0; }
+            }
+            while (true) {
+                const chunk = await reader.read();
+                if (chunk.done) break;
+                resetTimer();
+                buffer += decoder.decode(chunk.value, { stream: true });
+                let newline;
+                while ((newline = buffer.indexOf('\n')) !== -1) {
+                    const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
+                    if (line.trim()) accept(JSON.parse(line));
+                }
+            }
+            if (buffer.trim()) accept(JSON.parse(buffer));
+            if (!done) throw new Error('Search ended early. Collected results kept.');
+        } finally {
+            clearTimeout(timer);
+            // Keep identity details when there are no matching fishing events
+            if (!controller.signal.aborted) activityLog.add(identities.filter(row => !eventIds.has(row.vesselId) && (!row.mmsi || !eventMmsis.has(String(row.mmsi)))));
+            renderActivityLog();
+            updateDashboardStats();
         }
-        const eventIds = new Set(events.map(row => row.vesselId));
-        const eventMmsis = new Set(events.filter(row => row.mmsi).map(row => String(row.mmsi)));
-        const records = [...events, ...identities.filter(row => !eventIds.has(row.vesselId) && (!row.mmsi || !eventMmsis.has(String(row.mmsi))))];
-        const added = activityLog.add(records);
-        plotEvents(events, true);
-        renderActivityLog();
-        updateDashboardStats();
-        // Keep successful searches quiet and only show short notices when needed
-        status.hidden = events.length > 0;
-        status.textContent = events.length ? '' : identities.length ? 'No fishing events found for these vessels.' : 'No matching vessels found.';
+        status.hidden = eventCount > 0 && !failed;
+        status.textContent = failed ? 'Some fishing history could not be retrieved. Collected results kept.' : eventCount ? '' : identities.length ? 'No fishing events found.' : 'No matching vessels found.';
     } catch (error) {
         status.hidden = false;
-        status.textContent = error.message;
-    } finally { button.disabled = false; button.textContent = originalLabel; }
+        status.textContent = controller.signal.aborted ? (controller.signal.reason === 'cancelled' ? 'Search cancelled. Collected results kept.' : 'Search timed out. Collected results kept.') : error.message;
+    } finally { controller.abort(); manualSearchController = null; cancelManual.hidden = true; button.disabled = false; button.textContent = originalLabel; }
 });
 
 // Keep track of the map and its layers
@@ -389,6 +505,12 @@ document.getElementById("area-preset")?.addEventListener("change", event => {
 document.getElementById("area-filter-form")?.addEventListener("submit", async event => {
     event.preventDefault();
 
+    if (areaSearchController) return;
+    const controller = new AbortController();
+    areaSearchController = controller;
+    const button = event.currentTarget.querySelector('button[type=submit]');
+    button.disabled = true;
+    cancelArea.hidden = false;
     const status = document.getElementById("area-status");
     const minLat = parseFloat(document.getElementById("min-lat").value);
     const minLng = parseFloat(document.getElementById("min-lng").value);
@@ -417,6 +539,7 @@ document.getElementById("area-filter-form")?.addEventListener("submit", async ev
     try {
         const response = await fetch("/api/4wings/area", {
             method: "POST",
+            signal: controller.signal,
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ minLat, minLng, maxLat, maxLng, startDate, endDate, resolution })
         });
@@ -432,10 +555,15 @@ document.getElementById("area-filter-form")?.addEventListener("submit", async ev
         );
         const vesselEvents = data.vesselEvents || [];
 
+        if (controller.signal.aborted) return;
         const added = render4WingsData(records, vesselEvents, resolution, data.vesselIdentities || []);
         status.textContent = `Loaded ${records.length} grid cells and ${vesselEvents.length} vessel events in area; ${added} new log records added.`;
     } catch (error) {
-        status.textContent = error.message;
+        status.textContent = controller.signal.aborted ? "Area search cancelled." : error.message;
+    } finally {
+        areaSearchController = null;
+        cancelArea.hidden = true;
+        button.disabled = false;
     }
 });
 
@@ -488,7 +616,7 @@ function render4WingsData(records, vesselEvents, resolution, identities = []) {
     const identityRows = ActivityLog.vessels(identities);
     for (const row of eventRows) {
         const identity = identityRows.find(v => v.vesselId === row.vesselId || (v.mmsi && row.mmsi && String(v.mmsi) === String(row.mmsi)));
-        if (identity) for (const field of ['name', 'mmsi', 'imo', 'flag', 'type', 'gear']) if (!row[field]) row[field] = identity[field];
+        if (identity) for (const field of ['name', 'mmsi', 'imo', 'flag', 'type', 'gear']) if (!row[field] || /^(insufficient[ _-]+data|unknown|n\/a|[-—])$/i.test(row[field])) row[field] = identity[field];
     }
     plotEvents(eventRows);
 
