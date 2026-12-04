@@ -242,94 +242,36 @@ app.get('/api/vessels/events', async (req, res) => {
     }
 });
 
-//api route for 4wings area-filtered fishing effort
+// Stream fishing events for the chosen area and keep the grid report for custom dates
 app.post('/api/4wings/area', async (req, res) => {
-    if (!req.session.loggedin) {
-        return res.status(401).json({ error: 'Please log in.' });
-    }
-
+    if (!req.session.loggedin) return res.status(401).json({ error: 'Please log in.' });
     const token = process.env.GFW_API_TOKEN || GFW_TOKEN;
-    if (!token) {
-        return res.status(500).json({ error: 'GFW API token is not configured.' });
-    }
-
-    // Cancel area requests and gear lookups when the browser disconnects
+    if (!token) return res.status(500).json({ error: 'GFW API token is not configured.' });
+    const { minLat, minLng, maxLat, maxLng, startDate, endDate, resolution = 'LOW', allDates = false } = req.body;
+    const bounds = [minLat, minLng, maxLat, maxLng];
+    if (!bounds.every(Number.isFinite) || minLat < -90 || maxLat > 90 || minLng < -180 || maxLng > 180 || minLat >= maxLat || minLng >= maxLng) return res.status(400).json({error: 'Enter valid area coordinates.'});
+    if (!allDates && (!/^\d{4}-\d{2}-\d{2}$/.test(startDate || '') || !/^\d{4}-\d{2}-\d{2}$/.test(endDate || '') || startDate >= endDate)) return res.status(400).json({error: 'Choose a valid date range.'});
+    if (!['LOW', 'HIGH'].includes(resolution)) return res.status(400).json({error: 'Invalid grid resolution.'});
     const controller = new AbortController();
     const signal = controller.signal;
     res.on('close', () => controller.abort());
-
-    const {
-        minLat,
-        minLng,
-        maxLat,
-        maxLng,
-        startDate = '2025-09-01',
-        endDate = '2025-09-15',
-        resolution = 'LOW'
-    } = req.body;
-
-    const params = new URLSearchParams({
-        'spatial-resolution': resolution,
-        'temporal-resolution': 'DAILY',
-        'group-by': 'FLAGANDGEARTYPE',
-        'datasets[0]': FISHING_EFFORT_DATASET,
-        'date-range': `${startDate},${endDate}`,
-        'format': 'JSON'
-    });
-
-    const geojson = {
-        type: 'Polygon',
-        coordinates: [[
-            [Number(minLng), Number(minLat)],
-            [Number(maxLng), Number(minLat)],
-            [Number(maxLng), Number(maxLat)],
-            [Number(minLng), Number(maxLat)],
-            [Number(minLng), Number(minLat)]
-        ]]
-    };
-
-    try {
-        const [reportRes, eventsRes] = await Promise.all([
-            fetch(`${API}/4wings/report?${params}`, {
-                method: 'POST',
-                signal,
-                headers: {
-                    Authorization: `Bearer ${token}`,
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({ geojson })
-            }),
-            fetch(`${API}/events?limit=100&offset=0`, {
-                method: 'POST',
-                signal,
-                headers: {
-                    Authorization: `Bearer ${token}`,
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({
-                    datasets: [FISHING_EVENTS_DATASET],
-                    startDate,
-                    endDate,
-                    geometry: geojson
-                })
-            })
-        ]);
-
-        const data = await reportRes.json();
-        const eventsData = eventsRes.ok ? await eventsRes.json() : { entries: [] };
-
-        if (!reportRes.ok) {
-            console.error('GFW 4Wings request failed:', reportRes.status, data);
-            return res.status(reportRes.status).json({ error: '4Wings area request failed.' });
-        }
-
+    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+    const geojson = {type: 'Polygon', coordinates: [[[minLng,minLat],[maxLng,minLat],[maxLng,maxLat],[minLng,maxLat],[minLng,minLat]]]};
+    const streaming = req.query.stream === '1';
+    const send = data => { if (streaming && !signal.aborted) res.write(JSON.stringify(data) + '\n'); };
+    const identityCache = new Map();
+    const events = new Map();
+    const allIdentities = new Set();
+    let report = {entries: []};
+    let enrichment = Promise.resolve();
+    // Look up missing gear details once per vessel rather than once per event
+    async function enrich(vesselEvents) {
         // Look up vessel identities for gear details that are missing from the events
-        const vesselEvents = eventsData.entries || [];
-        const ids = [...new Set(vesselEvents.map(event => event.vessel?.id).filter(Boolean))];
-        const vesselIdentities = [];
+        const ids = [...new Set(vesselEvents.map(event => event.vessel?.id).filter(Boolean))].filter(id => !identityCache.has(id));
+        const vesselIdentities = [...new Set(vesselEvents.map(event => identityCache.get(event.vessel?.id)).filter(Boolean))];
         const headers = { Authorization: `Bearer ${token}` };
         for (let i = 0; i < ids.length; i += 10) {
-            if (signal.aborted) return;
+            signal.throwIfAborted();
             const batch = ids.slice(i, i + 10);
             const params = new URLSearchParams({ 'datasets[0]': VESSEL_DATASET });
             batch.forEach((id, j) => params.set(`ids[${j}]`, id));
@@ -341,11 +283,12 @@ app.post('/api/4wings/area', async (req, res) => {
         // Use the singular dataset parameter for individual vessel lookups
         const found = new Set(vesselIdentities.flatMap(entry => [entry.selfReportedInfo].flat().filter(Boolean).map(info => info.id)));
         for (const id of ids.filter(id => !found.has(id))) {
-            if (signal.aborted) return;
+            signal.throwIfAborted();
             try {
                 const params = new URLSearchParams({ dataset: VESSEL_DATASET });
                 const payload = await gfwRequest(`${API}/vessels/${encodeURIComponent(id)}?${params}`, { headers, signal }, 'area single identity');
                 vesselIdentities.push(payload);
+                identityCache.set(id, payload);
                 found.add(id);
             } catch (error) { console.warn('[Area gear]', error.message); }
         }
@@ -353,19 +296,80 @@ app.post('/api/4wings/area', async (req, res) => {
         const matchedMmsis = new Set(vesselIdentities.flatMap(entry => [entry.selfReportedInfo, entry.registryInfo].flat().filter(Boolean).map(info => String(info.ssvid || ''))));
         const mmsis = [...new Set(vesselEvents.map(event => String(event.vessel?.ssvid || '')).filter(mmsi => /^\d{9}$/.test(mmsi) && !matchedMmsis.has(mmsi)))];
         for (const mmsi of mmsis) {
-            if (signal.aborted) return;
+            signal.throwIfAborted();
             try {
                 const matches = await searchGfwIdentities(mmsi, token, signal);
                 vesselIdentities.push(...matches.filter(entry => [entry.selfReportedInfo, entry.registryInfo].flat().filter(Boolean).some(info => String(info.ssvid) === mmsi)));
             } catch (error) { console.warn('[Area gear] MMSI lookup:', error.message); }
         }
+        for (const entry of vesselIdentities) {
+            for (const info of [entry.selfReportedInfo, entry.registryInfo].flat().filter(Boolean)) {
+                if (info.id) identityCache.set(info.id, entry);
+            }
+            allIdentities.add(entry);
+        }
+        for (const id of ids) if (!identityCache.has(id)) identityCache.set(id, null);
+        return vesselIdentities;
+    }
+    try {
+        if (streaming) {
+            res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache');
+            res.flushHeaders();
+        }
+        // Keep the browser informed even during a slow identity lookup
+        const heartbeat = setInterval(() => send({heartbeat: true}), 10000);
+        try {
+            // Keep the original grid report when the user chooses a specific date range
+            if (!allDates) {
+                const params = new URLSearchParams({'spatial-resolution': resolution, 'temporal-resolution': 'DAILY', 'group-by': 'FLAGANDGEARTYPE', 'datasets[0]': FISHING_EFFORT_DATASET, 'date-range': `${startDate},${endDate}`, format: 'JSON'});
+                try {
+                    report = await gfwRequest(`${API}/4wings/report?${params}`, {method: 'POST', headers, signal, body: JSON.stringify({geojson})}, 'area grid');
+                    send({entries: report.entries || []});
+                } catch (error) { signal.throwIfAborted(); send({warning: 'Grid report unavailable; continuing with fishing events.'}); }
+            }
+            // Leave dates out for all history and follow the API's next offset
+            const body = {datasets: [FISHING_EVENTS_DATASET], geometry: geojson, ...(allDates ? {} : {startDate, endDate})};
+            let offset = 0;
+            const seenPages = new Set();
+            while (!signal.aborted) {
+                const params = new URLSearchParams({limit: '100', offset: String(offset)});
+                const data = await gfwRequest(`${API}/events?${params}`, {method: 'POST', headers, signal, body: JSON.stringify(body)}, 'area events');
+                if (!Array.isArray(data.entries)) throw new Error('Unexpected area event response.');
+                const keys = data.entries.map(event => event.id || JSON.stringify([event.vessel?.id,event.start,event.end,event.position]));
+                const pageKey = JSON.stringify(keys);
+                if (keys.length && seenPages.has(pageKey)) throw new Error('API repeated an area event page.');
+                seenPages.add(pageKey);
+                const fresh = data.entries.filter((event,i) => { if (events.has(keys[i])) return false; events.set(keys[i],event); return true; });
+                // Send events immediately and look up gear separately so the next page can load
+                if (fresh.length) {
+                    send({vesselEvents: fresh, collected: events.size, total: data.total});
+                    enrichment = enrichment.then(async () => {
+                        if (signal.aborted) return;
+                        const vesselIdentities = await enrich(fresh);
+                        send({vesselEvents: fresh, vesselIdentities, collected: events.size, total: data.total});
+                    }).catch(error => { if (!signal.aborted) console.warn('[Area gear]', error.message); });
+                }
+                console.log(`[Area search] Offset ${offset}: ${keys.length} events, ${events.size} unique collected; total=${data.total}, nextOffset=${data.nextOffset}`);
+                // Try the next offset after a full page even if pagination metadata is missing or capped
+                if (!keys.length) break;
+                const next = Number(data.nextOffset);
+                const total = data.total == null ? NaN : Number(data.total);
+                if (next > offset) offset = next;
+                else if (keys.length >= 100 || (Number.isFinite(total) && offset + keys.length < total)) offset += keys.length;
+                else break;
+            }
+            // Finish filling in gear details before closing the search
+            await enrichment;
+            if (signal.aborted) return;
+            if (streaming) { send({done: true, collected: events.size}); res.end(); }
+            else res.json({...report, vesselEvents: [...events.values()], vesselIdentities: [...allIdentities]});
+        } finally { clearInterval(heartbeat); }
+    } catch (error) {
         if (signal.aborted) return;
-        console.log(`[Area gear] ${vesselEvents.length} events, ${vesselIdentities.length} identities`);
-        res.json({ ...data, vesselEvents, vesselIdentities });
-    } catch (err) {
-        if (signal.aborted) return;
-        console.error('Could not reach GFW 4Wings API:', err);
-        res.status(502).json({ error: 'Could not reach the 4Wings API.' });
+        console.warn('[Area search]', error.message);
+        if (res.headersSent) { send({error: error.message}); res.end(); }
+        else res.status(502).json({error: error.message});
     }
 });
 

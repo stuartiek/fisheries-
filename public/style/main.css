@@ -493,3 +493,8 @@ header nav a:hover {
 .log-date-range { font-size: 0.78rem; margin: 5px 0; color: #b8c7bf; }
 #vessel-tbody .locatable-row { cursor: pointer; }
 #vessel-tbody .selected-log-row, #vessel-tbody .selected-log-row:hover { background: #28473a; outline: 1px solid #34d399; outline-offset: -1px; }
+
+/* Keep the all dates checkbox aligned with the area controls */
+.area-date-toggle { display: flex; align-items: center; gap: 6px; }
+.form-panel .area-date-toggle input { width: auto; margin: 0; }
+#area-custom-dates[hidden] { display: none !important; }

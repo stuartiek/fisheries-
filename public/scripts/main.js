@@ -53,11 +53,11 @@ const ActivityLog = (() => {
     // Keep records in a map so repeat searches do not create duplicates
     class Store {
         // Start with an empty collection
-        constructor() { this.records = new Map(); }
+        constructor() { this.records = new Map(); this.nextOrder = 0; }
         // Add new rows or update rows that already exist
-        add(rows) { let added = 0; for (const row of rows) { const previous = this.records.get(row.key); if (!previous) added++; const sources = [...new Set([...(previous?.sources || (previous ? [previous.source] : [])), ...(row.sources || [row.source])])]; this.records.set(row.key, { ...previous, ...row, sources }); } return added; }
+        add(rows) { let added = 0; for (const row of rows) { const previous = this.records.get(row.key); if (!previous) added++; const sources = [...new Set([...(previous?.sources || (previous ? [previous.source] : [])), ...(row.sources || [row.source])])]; const addedOrder = previous?.addedOrder ?? (Number.isSafeInteger(row.addedOrder) ? row.addedOrder : this.nextOrder++); this.nextOrder = Math.max(this.nextOrder, addedOrder + 1); const merged = { ...previous, ...row, sources, addedOrder }; for (const field of ["name", "mmsi", "imo", "flag", "type", "gear"]) if (missing(row[field]) && !missing(previous?.[field])) merged[field] = previous[field]; this.records.set(row.key, merged); } return added; }
         // Remove every collected record
-        clear() { this.records.clear(); }
+        clear() { this.records.clear(); this.nextOrder = 0; }
         // Match all filters before limiting the number of rows
         filter(filters = {}) {
             const contains = (value, term) => !normal(term) || normal(value).includes(normal(term));
@@ -68,8 +68,23 @@ const ActivityLog = (() => {
                 return (!filters.fromDate || row.date >= filters.fromDate) && (!filters.toDate || row.date <= filters.toDate);
             };
             const matches = [...this.records.values()].filter(row => dateMatches(row) && [row.name,row.mmsi,row.imo].some(value => contains(value, filters.query)) && contains(row.flag, filters.flag) && contains(row.type, filters.type) && contains(row.gear, filters.gear) && (!filters.source || (row.sources || [row.source]).includes(filters.source)));
-            // Put the newest events first and keep undated vessels at the bottom
-            matches.sort((a, b) => (Date.parse(b.timestamp || b.date) || -Infinity) - (Date.parse(a.timestamp || a.date) || -Infinity));
+            // Sort the matching rows before limiting them and keep missing values at the bottom
+            const field = filters.sortBy || 'date';
+            const direction = filters.sortDirection === 'asc' ? 1 : -1;
+            const sortValue = row => {
+                if (field === 'date') return Date.parse(row.timestamp || row.date);
+                if (field === 'added') return row.addedOrder;
+                if (field === 'hours') return missing(row.hours) ? NaN : Number(row.hours);
+                if (field === 'source') return (row.sources || [row.source]).join(' / ');
+                return row[field];
+            };
+            const absent = value => typeof value === 'number' ? !Number.isFinite(value) : missing(value);
+            matches.sort((a, b) => {
+                const x = sortValue(a), y = sortValue(b);
+                if (absent(x) !== absent(y)) return absent(x) ? 1 : -1;
+                const comparison = absent(x) ? 0 : typeof x === 'number' && typeof y === 'number' ? x - y : String(x).localeCompare(String(y), undefined, { numeric: true, sensitivity: 'base' });
+                return direction * comparison || b.addedOrder - a.addedOrder;
+            });
             const limit = Number(filters.limit);
             return { rows: limit > 0 ? matches.slice(0, limit) : matches, matched: matches.length, total: this.records.size };
         }
@@ -122,7 +137,23 @@ const ActivityLog = (() => {
 // Handle the dashboard searches, map, activity log and downloads
 
 
-// Keep track of how many CSV downloads have been started on this page
+// Keep each account's collected records and download count on this browser
+const dashboardStorageKey = `fisheries-dashboard-v1:${document.body.dataset.dashboardUser}`;
+let storageWarningShown = false;
+function saveDashboard() {
+    try {
+        localStorage.setItem(dashboardStorageKey, JSON.stringify({ rows: [...activityLog.records.values()], savedDatasets }));
+    } catch (error) {
+        if (!storageWarningShown) {
+            storageWarningShown = true;
+            console.warn('Could not save dashboard locally:', error);
+            const notice = document.getElementById('storage-notice');
+            if (notice) notice.textContent = 'Browser storage is full or unavailable. Recent results may not survive refresh.';
+        }
+    }
+}
+
+// Keep track of how many CSV downloads have been started
 let savedDatasets = 0;
 
 // Download only the filtered rows from the activity log
@@ -180,6 +211,7 @@ function downloadCSV() {
 
     // Add one to the saved datasets counter after starting the download
     document.getElementById("kpi-pending").textContent = ++savedDatasets;
+    saveDashboard();
 
     // Clean up the temporary link after the download
     setTimeout(() => URL.revokeObjectURL(url), 1000);
@@ -187,6 +219,13 @@ function downloadCSV() {
 
 // Keep one collection of records from both vessel searches and area searches
 const activityLog = new ActivityLog.Store();
+// Bring back collected data before drawing the dashboard
+try {
+    const saved = JSON.parse(localStorage.getItem(dashboardStorageKey) || 'null');
+    if (saved && Array.isArray(saved.rows)) activityLog.add(saved.rows.filter(row => row && typeof row.key === 'string'));
+    if (Number.isSafeInteger(saved?.savedDatasets) && saved.savedDatasets >= 0) savedDatasets = saved.savedDatasets;
+} catch (error) { console.warn('Could not restore dashboard:', error); }
+ document.getElementById('kpi-pending').textContent = savedDatasets;
 let activeLogFilters = {};
 let selectedLogKey = null;
 let manualSearchController = null;
@@ -201,6 +240,7 @@ function updateDashboardStats() {
     document.getElementById("kpi-gear").textContent = stats.topGear || "-";
     // Count collected fishing events from both searches without counting duplicates
     document.getElementById("kpi-hours").textContent = stats.hours === null ? "-" : `${stats.hours.toFixed(1)} hrs`;
+    saveDashboard();
 }
 const logForm = document.getElementById("log-filter-form");
 
@@ -220,6 +260,7 @@ function renderActivityLog() {
         // Only rows with real coordinates can move the map
         if (row.position) {
             tr.classList.add("locatable-row");
+            tr.dataset.logKey = row.key;
             tr.classList.toggle("selected-log-row", row.key === selectedLogKey);
             tr.tabIndex = 0;
             const select = () => selectLogRow(row, tr);
@@ -237,17 +278,33 @@ function renderActivityLog() {
         td.colSpan = 9;
         td.textContent = total ? "No records match these filters." : "No data loaded yet.";
     }
-    document.getElementById("log-status").textContent = `${rows.length} shown of ${matched} matching / ${total} collected.`;
+    document.getElementById("log-status").textContent = `${rows.length} shown of ${total} total`;
 }
 
-// Scroll to the map and highlight the event that was selected
+// Highlight the same vessel whether it was clicked on the map or in the log
+function highlightVessel(key) {
+    selectedLogKey = key;
+    document.querySelectorAll(".locatable-row").forEach(tr => {
+        tr.classList.toggle("selected-log-row", tr.dataset.logKey === key);
+    });
+    for (const [markerKey, marker] of eventMarkers) {
+        const selected = markerKey === key;
+        marker.setRadius(vesselDotRadius(selected));
+        marker.setStyle({ color: selected ? "#34d399" : "#ffffff", weight: selected ? 1.5 : 0.4 });
+    }
+    eventMarkers.get(key)?.bringToFront();
+}
+
+// Scroll to the map when a vessel is selected from the log
 function selectLogRow(row, tr) {
     if (!map) return;
-    selectedLogKey = row.key;
-    document.querySelectorAll(".selected-log-row").forEach(el => el.classList.remove("selected-log-row"));
-    tr.classList.add("selected-log-row");
-    for (const [key, marker] of eventMarkers) marker.setStyle({ color: key === row.key ? "#34d399" : "#ffffff", weight: key === row.key ? 3 : 1.5 });
+    highlightVessel(row.key);
     const marker = eventMarkers.get(row.key);
+    // Show the dots when a vessel is selected from the log
+    if (marker && !map.hasLayer(eventLayer)) {
+        document.getElementById('map-display').value = 'both';
+        syncMapDisplay();
+    }
     document.getElementById("map").scrollIntoView({ behavior: "smooth", block: "center" });
     map.stop();
     map.setView(row.position, Math.max(8, map.getZoom()));
@@ -281,12 +338,11 @@ function syncDateOptions() {
     for (const side of ['from', 'to']) {
         const check = document.getElementById(`log-${side}-mode`);
         const input = document.getElementById(`log-${side}-date`);
-        check.disabled = !min;
-        if (!min) check.checked = false;
+        check.disabled = !min && !check.checked && !activeLogFilters[`${side}Date`];
         input.min = min;
         input.max = max;
-        input.disabled = !check.checked;
-        if (!check.checked) input.value = '';
+        input.disabled = !check.checked || !min;
+        if (input.disabled) input.value = '';
         else clampLogDate(input, side);
     }
 }
@@ -297,13 +353,20 @@ logForm.addEventListener('input', event => {
 });
 logForm.addEventListener('change', event => {
     if (event.target.name === 'source') syncDateOptions();
+    // Leave sorting and other filter changes pending until Apply filters is pressed
 });
 for (const side of ['from', 'to']) {
     const check = document.getElementById(`log-${side}-mode`);
     const input = document.getElementById(`log-${side}-date`);
     check.addEventListener('change', () => {
-        if (!check.checked) delete activeLogFilters[`${side}Date`];
-        renderActivityLog();
+        // Turning a date filter off applies straight away without applying other pending changes
+        if (!check.checked) {
+            delete activeLogFilters[`${side}Date`];
+            renderActivityLog();
+        } else {
+            // Enable the calendar but wait for Apply filters before changing the results
+            syncDateOptions();
+        }
     });
     input.addEventListener('change', () => clampLogDate(input, side));
     input.addEventListener('blur', () => clampLogDate(input, side));
@@ -339,13 +402,15 @@ logForm.addEventListener("reset", () => {
 document.getElementById("clear-log").addEventListener("click", () => {
     if (confirm("Clear all collected activity log records?")) {
         manualSearchController?.abort("cancelled");
-        areaSearchController?.abort("cancelled");
+        areaSearchController?.abort("cleared");
         selectedLogKey = null;
         activityLog.clear();
         activeLogFilters = {};
         logForm.reset();
         eventLayer?.clearLayers();
         eventMarkers.clear();
+        gridLayer?.clearLayers();
+        officialGrid = null;
         latestAreaGear = "—";
         renderActivityLog();
         updateDashboardStats();
@@ -447,6 +512,64 @@ let gridLayer;
 let areaBoxLayer;
 let eventLayer;
 const eventMarkers = new Map();
+let officialGrid = null;
+
+// Show either map layer or both without changing the collected records
+function syncMapDisplay() {
+    if (!map) return;
+    const mode = document.getElementById('map-display').value;
+    for (const [layer, visible] of [[eventLayer, mode !== 'grid'], [gridLayer, mode !== 'dots']]) {
+        if (visible && !map.hasLayer(layer)) map.addLayer(layer);
+        if (!visible && map.hasLayer(layer)) map.removeLayer(layer);
+    }
+    if (mode !== 'dots') redrawGrid();
+}
+
+// Group collected area event positions into cells when an official grid is unavailable
+function redrawGrid() {
+    if (!gridLayer) return;
+    gridLayer.clearLayers();
+    const resolution = document.getElementById('spatial-res').value;
+    const size = resolution === 'HIGH' ? 0.01 : 0.1;
+    const official = officialGrid && officialGrid.resolution === resolution;
+    if (official) {
+        drawOfficialCells(officialGrid.records, resolution);
+        return;
+    }
+    const cells = new Map();
+    for (const row of activityLog.records.values()) {
+        if (!(row.sources || [row.source]).includes('Area event') || !row.position) continue;
+        const [lat, lon] = row.position;
+        const y = Math.min(Math.floor(lat / size), Math.round(90 / size) - 1);
+        const x = Math.min(Math.floor(lon / size), Math.round(180 / size) - 1);
+        const key = `${y},${x}`;
+        const cell = cells.get(key) || { lat: y * size, lon: x * size, count: 0 };
+        cell.count++;
+        cells.set(key, cell);
+    }
+    for (const cell of cells.values()) {
+        const color = cell.count > 20 ? '#ef4444' : cell.count > 5 ? '#facc15' : '#34d399';
+        L.rectangle([[cell.lat, cell.lon], [cell.lat + size, cell.lon + size]], {pane: "fishingGridPane", color, weight: 1, fillOpacity: 0.45})
+            .bindPopup(`Collected fishing event positions: ${cell.count}`).addTo(gridLayer);
+    }
+}
+
+document.getElementById('map-display').addEventListener('change', syncMapDisplay);
+document.getElementById('spatial-res').addEventListener('change', redrawGrid);
+
+// Keep dots small when zoomed out and make them easier to see when zoomed in
+function vesselDotRadius(selected = false) {
+    const zoom = map ? map.getZoom() : 5;
+    const radius = Math.min(6, Math.max(1.5, 1.5 + (zoom - 6) * 0.5));
+    return selected ? radius + 2 : radius;
+}
+
+// Resize the visible dots without changing their invisible click areas
+function resizeVesselDots() {
+    for (const [key, marker] of eventMarkers) {
+        marker.setRadius(vesselDotRadius(key === selectedLogKey));
+    }
+}
 
 // Plot collected fishing events and keep their popups safe to display
 function plotEvents(rows, zoom = false) {
@@ -460,7 +583,14 @@ function plotEvents(rows, zoom = false) {
         for (const line of [row.name || "Unnamed vessel", `MMSI: ${row.mmsi || "—"}`, `Event: ${row.event || "—"}`, `Hours: ${row.hours || "—"}`, `Position: ${row.position.join(", ")}`]) {
             const item = document.createElement("div"); item.textContent = line; popup.appendChild(item);
         }
-        const marker = L.circleMarker(row.position, { radius: 5, color: "#ffffff", weight: 1.5, fillColor: "#06b6d4", fillOpacity: 0.95 }).bindPopup(popup).addTo(eventLayer);
+        // Keep the visible dots small so the grid colours stand out
+        const marker = L.circleMarker(row.position, { pane: "vesselEventPane", radius: vesselDotRadius(row.key === selectedLogKey), color: "#ffffff", weight: 0.4, fillColor: "#06b6d4", fillOpacity: 0.8, interactive: false }).bindPopup(popup).addTo(eventLayer);
+        // Give each dot a bigger invisible click area above the grid
+        L.circleMarker(row.position, { pane: "vesselHitPane", radius: 7, stroke: false, fill: true, fillColor: "#000000", fillOpacity: 0, bubblingMouseEvents: false })
+            .on("click", () => {
+                highlightVessel(row.key);
+                marker.openPopup();
+            }).addTo(eventLayer);
         eventMarkers.set(row.key, marker);
     }
     if (zoom && points.length) map.fitBounds(L.latLngBounds(points), { padding: [25, 25], maxZoom: 8 });
@@ -472,18 +602,49 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!mapElement || typeof L === "undefined") return;
 
     map = L.map("map").setView([57.8, -1.0], 5);
+    map.on("zoomend", resizeVesselDots);
 
     // Load the base map tiles
     L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
         attribution: "&copy; OpenStreetMap contributors | Global Fishing Watch 4Wings"
     }).addTo(map);
 
+    // Draw grids above the dots but keep invisible vessel click areas on top
+    map.createPane("vesselEventPane").style.zIndex = 410;
+    map.createPane("fishingGridPane").style.zIndex = 420;
+    map.createPane("areaOutlinePane").style.zIndex = 430;
+    map.createPane("vesselHitPane").style.zIndex = 440;
+    map.getPane("areaOutlinePane").style.pointerEvents = "none";
+    map.getPane("vesselEventPane").style.pointerEvents = "none";
+
     gridLayer = L.layerGroup().addTo(map);
     areaBoxLayer = L.layerGroup().addTo(map);
     eventLayer = L.layerGroup().addTo(map);
+    previewArea();
+    plotEvents([...activityLog.records.values()].filter(row => row.source !== "Area grid"));
+    syncMapDisplay();
 });
 
-// Update coordinate inputs when a preset area is chosen
+// Show the selected area without loading any fishing data
+function previewArea() {
+    if (!map || !areaBoxLayer) return;
+    const values = ['min-lat', 'min-lng', 'max-lat', 'max-lng'].map(id => document.getElementById(id).value.trim());
+    const [south, west, north, east] = values.map(Number);
+    if (values.some(value => !value) || !values.map(Number).every(Number.isFinite) || south < -90 || north > 90 || west < -180 || east > 180 || south >= north || west >= east) return;
+    const bounds = [[south, west], [north, east]];
+    areaBoxLayer.clearLayers();
+    L.rectangle(bounds, {
+        pane: "areaOutlinePane",
+        color: "#06b6d4",
+        weight: 2,
+        dashArray: "6, 6",
+        fillOpacity: 0.05,
+        interactive: false
+    }).addTo(areaBoxLayer);
+    map.fitBounds(bounds, { padding: [20, 20] });
+}
+
+// Update the coordinates and preview the area when a preset is chosen
 document.getElementById("area-preset")?.addEventListener("change", event => {
     const value = event.target.value;
     if (value === "VIEWPORT" && map) {
@@ -499,9 +660,21 @@ document.getElementById("area-preset")?.addEventListener("change", event => {
         document.getElementById("max-lat").value = maxLat;
         document.getElementById("max-lng").value = maxLng;
     }
+    previewArea();
+    if (!areaSearchController) document.getElementById("area-status").textContent = "";
 });
 
-// Submit area filter form and plot 4Wings grid cells on Leaflet
+// Leave dates open by default without disabling grid resolution
+const allAreaDates = document.getElementById('area-all-dates');
+function syncAreaDates() {
+    const all = allAreaDates.checked;
+    document.getElementById('area-custom-dates').hidden = all;
+    for (const id of ['start-date','end-date']) document.getElementById(id).disabled = all;
+}
+allAreaDates.addEventListener('change', syncAreaDates);
+syncAreaDates();
+
+// Submit the area and stream each page into the log and map
 document.getElementById("area-filter-form")?.addEventListener("submit", async event => {
     event.preventDefault();
 
@@ -510,6 +683,8 @@ document.getElementById("area-filter-form")?.addEventListener("submit", async ev
     areaSearchController = controller;
     const button = event.currentTarget.querySelector('button[type=submit]');
     button.disabled = true;
+    const originalLabel = button.textContent;
+    button.textContent = "Searching...";
     cancelArea.hidden = false;
     const status = document.getElementById("area-status");
     const minLat = parseFloat(document.getElementById("min-lat").value);
@@ -520,57 +695,97 @@ document.getElementById("area-filter-form")?.addEventListener("submit", async ev
     const endDate = document.getElementById("end-date").value;
     const resolution = document.getElementById("spatial-res").value;
 
-    status.textContent = "Loading 4Wings data for selected area...";
+    status.textContent = "";
+    const allDates = allAreaDates.checked;
+    latestAreaGear = "—";
+    let count = 0, done = false, warning = "";
+    let gridRecords = [];
+    let timer;
+    const resetTimer = () => { clearTimeout(timer); timer = setTimeout(() => controller.abort("timeout"), 90000); };
+    resetTimer();
+    officialGrid = null;
+    redrawGrid();
 
-    // Draw the selected area bounding box on the map
-    if (areaBoxLayer && map) {
-        areaBoxLayer.clearLayers();
-        const bounds = [[minLat, minLng], [maxLat, maxLng]];
-        L.rectangle(bounds, {
-            color: "#06b6d4",
-            weight: 2,
-            dashArray: "6, 6",
-            fillOpacity: 0.05
-        }).addTo(areaBoxLayer);
-        map.fitBounds(bounds, { padding: [20, 20] });
-    }
+    // Keep the outline in sync with the coordinates being searched
+    previewArea();
 
     // Send the selected area and dates to the server
     try {
-        const response = await fetch("/api/4wings/area", {
+        const response = await fetch("/api/4wings/area?stream=1", {
             method: "POST",
             signal: controller.signal,
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ minLat, minLng, maxLat, maxLng, startDate, endDate, resolution })
+            body: JSON.stringify({ minLat, minLng, maxLat, maxLng, startDate, endDate, resolution, allDates })
         });
-        const data = await response.json();
+        if (!response.ok) throw new Error((await response.json()).error || 'Area search failed.');
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        // Add events as they arrive and update the same rows when gear details arrive
+        function accept(data) {
+            if (controller.signal.aborted) return;
+            if (data.error) throw new Error(data.error);
+            if (data.warning) warning = data.warning;
+            if (data.entries) {
+                gridRecords = data.entries.flatMap(entry => Object.values(entry).flat());
+                if (gridRecords.length) { officialGrid = {records: gridRecords, resolution}; redrawGrid(); }
+            }
+            if (data.vesselEvents?.length) {
+                render4WingsData([], data.vesselEvents, resolution, data.vesselIdentities || [], false);
+                count = data.collected || count;
+                button.textContent = `Searching (${count})...`;
 
-        if (!response.ok) {
-            throw new Error(data.error || "Failed to load 4Wings area data.");
+            }
+            if (data.done) done = true;
         }
-
-        // Turn the nested 4Wings results into one list
-        const records = (data.entries || []).flatMap(entry =>
-            Object.values(entry).flat()
-        );
-        const vesselEvents = data.vesselEvents || [];
-
-        if (controller.signal.aborted) return;
-        const added = render4WingsData(records, vesselEvents, resolution, data.vesselIdentities || []);
-        status.textContent = `Loaded ${records.length} grid cells and ${vesselEvents.length} vessel events in area; ${added} new log records added.`;
+        while (true) {
+            const chunk = await reader.read();
+            if (chunk.done) break;
+            resetTimer();
+            buffer += decoder.decode(chunk.value, {stream: true});
+            let newline;
+            while ((newline = buffer.indexOf('\n')) !== -1) {
+                const line = buffer.slice(0,newline); buffer = buffer.slice(newline+1);
+                if (line.trim()) accept(JSON.parse(line));
+            }
+        }
+        if (buffer.trim()) accept(JSON.parse(buffer));
+        if (!done) throw new Error('Area search ended early. Collected results kept.');
+        status.textContent = warning;
     } catch (error) {
-        status.textContent = controller.signal.aborted ? "Area search cancelled." : error.message;
+        status.textContent = controller.signal.aborted ? "Area search stopped. Collected results kept." : error.message;
     } finally {
+        clearTimeout(timer);
+        if (!controller.signal.aborted) controller.abort();
+        // Keep the custom grid even if the event search was cancelled
+        if (gridRecords.length && controller.signal.reason !== "cleared") render4WingsData(gridRecords, [], resolution, [], true, count === 0 && done);
         areaSearchController = null;
         cancelArea.hidden = true;
         button.disabled = false;
+        button.textContent = originalLabel;
     }
 });
 
 // Draw the latest area results and add them to the log
-function render4WingsData(records, vesselEvents, resolution, identities = []) {
-    if (gridLayer) gridLayer.clearLayers();
+function render4WingsData(records, vesselEvents, resolution, identities = [], drawGrid = true, gridFallback = true) {
+    if (drawGrid && records.length) officialGrid = {records, resolution};
+    const eventRows = ActivityLog.area([], vesselEvents, resolution);
+    // Fill missing gear using the matching vessel identity rather than the surrounding grid
+    const identityRows = ActivityLog.vessels(identities);
+    for (const row of eventRows) {
+        const identity = identityRows.find(v => v.vesselId === row.vesselId || (v.mmsi && row.mmsi && String(v.mmsi) === String(row.mmsi)));
+        if (identity) for (const field of ['name', 'mmsi', 'imo', 'flag', 'type', 'gear']) if (!row[field] || /^(insufficient[ _-]+data|unknown|n\/a|[-—])$/i.test(row[field])) row[field] = identity[field];
+    }
+    plotEvents(eventRows);
+    const added = activityLog.add(eventRows.length ? eventRows : gridFallback ? ActivityLog.area(records, [], resolution) : []);
+    renderActivityLog();
+    updateDashboardStats();
+    if (document.getElementById('map-display').value !== 'dots') redrawGrid();
+    return added;
+}
 
+// Draw the official grid cells when the API returns a custom-date report
+function drawOfficialCells(records, resolution) {
     const cellSize = resolution === "HIGH" ? 0.01 : 0.1;
     let totalHours = 0;
     const gearCounts = {};
@@ -594,6 +809,7 @@ function render4WingsData(records, vesselEvents, resolution, identities = []) {
         if (gridLayer && !isNaN(lat) && !isNaN(lon)) {
             const color = hours > 20 ? "#ef4444" : hours > 5 ? "#facc15" : "#34d399";
             L.rectangle([[lat, lon], [lat + cellSize, lon + cellSize]], {
+                pane: "fishingGridPane",
                 color,
                 weight: 1,
                 fillColor: color,
@@ -610,22 +826,8 @@ function render4WingsData(records, vesselEvents, resolution, identities = []) {
         }
     });
 
-    // Keep event markers from both search types on the map
-    const eventRows = ActivityLog.area([], vesselEvents, resolution);
-    // Fill missing gear using the matching vessel identity rather than the surrounding grid
-    const identityRows = ActivityLog.vessels(identities);
-    for (const row of eventRows) {
-        const identity = identityRows.find(v => v.vesselId === row.vesselId || (v.mmsi && row.mmsi && String(v.mmsi) === String(row.mmsi)));
-        if (identity) for (const field of ['name', 'mmsi', 'imo', 'flag', 'type', 'gear']) if (!row[field] || /^(insufficient[ _-]+data|unknown|n\/a|[-—])$/i.test(row[field])) row[field] = identity[field];
-    }
-    plotEvents(eventRows);
-
-    const topGear = Object.entries(gearCounts).sort((a, b) => b[1] - a[1])[0];
-    latestAreaGear = topGear ? topGear[0] : "—";
-
-    // Add area events to the shared log, using grid cells only when no events are available
-    const added = activityLog.add(eventRows.length ? eventRows : ActivityLog.area(records, [], resolution));
-    renderActivityLog();
-    updateDashboardStats();
-    return added;
 }
+
+// Restore the table and counters even if the map library is unavailable
+renderActivityLog();
+updateDashboardStats();
