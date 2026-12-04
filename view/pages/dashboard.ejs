@@ -1,5 +1,6 @@
 <!DOCTYPE html>
 <html lang="en">
+    <%# Load the page styles and map library styles %>
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -8,6 +9,7 @@
         <title>Fisheries | Dashboard</title>
     </head>
     <body>
+        <%# Show the logged-in user and logout link %>
         <header>
             <h2>Fisheries Dashboard</h2>
             <div class="header-right">
@@ -19,6 +21,7 @@
         </header>
 
         <div class="dashboard-content">
+            <%# Show any messages sent back by the server %>
             <% if (locals.error_msg) { %>
                 <p class="error-msg"><%= error_msg %></p>
             <% } %>
@@ -26,14 +29,14 @@
                 <p class="success-msg"><%= success_msg %></p>
             <% } %>
 
-            <!-- KPI Summary Row -->
+            <%# Show the collected vessels, fishing hours and CSV downloads %>
             <div class="kpi-grid">
                 <div class="kpi-card">
                     <span class="kpi-label">Tracked Vessels</span>
-                    <h3 id="kpi-vessels">—</h3>
+                    <h3 id="kpi-vessels">0</h3>
                 </div>
                 <div class="kpi-card">
-                    <span class="kpi-label">Total Fishing Hours</span>
+                    <span class="kpi-label">Collected Fishing Event Hours</span>
                     <h3 id="kpi-hours">—</h3>
                 </div>
                 <div class="kpi-card">
@@ -42,12 +45,13 @@
                 </div>
                 <div class="kpi-card">
                     <span class="kpi-label">Saved Datasets</span>
-                    <h3 id="kpi-pending">—</h3>
+                    <h3 id="kpi-pending">0</h3>
                 </div>
             </div>
 
-            <!-- Main Dashboard Panels (Ready for API integration) -->
+            <%# Keep the map and area search next to each other %>
             <div class="dashboard-main">
+                <%# Hold the interactive map and loading message %>
                 <div class="panel map-panel">
                     <div class="panel-header">
                         <h3>Map View</h3>
@@ -56,8 +60,11 @@
                     <div id="map" style="width: 100%; height: 450px; border-radius: 8px;"></div>
                 </div>
 
+                <%# Let the user choose an area and date range %>
+
                 <div class="panel form-panel">
                     <h3>Filter Data by Area</h3>
+                    <%# Collect the coordinates and resolution for the area search %>
                     <form id="area-filter-form">
                         <label for="area-preset">Preset Area</label>
                         <select id="area-preset">
@@ -94,7 +101,7 @@
                 </div>
             </div>
 
-            <!-- Compare fishing activity across two date ranges -->
+            <%# Compare fishing activity over two date ranges %>
             <div class="panel compare-panel">
                 <div class="panel-header compare-panel-header">
                     <div>
@@ -149,10 +156,12 @@
 
                 <p id="compare-status" class="sync-meta" role="status">Choose a timeframe and click Compare Periods.</p>
 
+                <%# Show the comparison results once they are ready %>
+
                 <div id="compare-results" class="compare-results hidden">
                     <div class="compare-kpi-grid">
                         <div class="compare-kpi-card">
-                            <span class="kpi-label">Total Fishing Hours</span>
+                            <span class="kpi-label">Collected Fishing Event Hours</span>
                             <div class="compare-kpi-values">
                                 <div><small>Period A:</small> <strong id="cmp-hours-a">—</strong></div>
                                 <div><small>Period B:</small> <strong id="cmp-hours-b">—</strong></div>
@@ -187,6 +196,8 @@
                             <span id="cmp-gear-note" class="delta-badge flat">—</span>
                         </div>
                     </div>
+
+                    <%# Show the comparison chart and breakdown table %>
 
                     <div class="compare-visual-grid">
                         <div class="compare-subpanel">
@@ -230,34 +241,60 @@
                 </div>
             </div>
 
-            <!--vessel search panel -->
+            <%# Search for vessels and add them to the log %>
             <div class="panel vessel-search-panel">
             <h3>Search vessels</h3>
             <form id="vessel-search-form">
                 <label for="vessel-query">Vessel name, IMO, or MMSI</label>
                 <input id="vessel-query" name="query" required>
-                <button type="submit">Search</button>
+                <button type="submit" class="btn-primary">Search and add to log</button>
             </form>
-            <p id="vessel-search-status" role="status"></p>
-            <ul id="vessel-results"></ul>
+            <p id="vessel-search-status" role="status" hidden></p>
+
         </div>
+
+            <%# Keep all collected activity in one place %>
 
             <div class="panel table-panel">
                 <div class="panel-header">
                     <h3>Activity Log</h3>
-
-
-  <button type="button" onclick="downloadCSV()">
-            Download CSV
-              </button>
+                    <%# Download the visible rows or clear the whole log %>
+                    <div class="log-actions">
+                        <button type="button" class="btn-primary" onclick="downloadCSV()">Download CSV</button>
+                        <button type="button" class="tab-btn" id="clear-log">Clear log</button>
+                    </div>
                 </div>
-                <table class="vessel-table">
+                <%# Filter the log without calling the API again %>
+                <details class="log-filters" open>
+                    <summary>Filter activity log</summary>
+                    <form id="log-filter-form">
+                        <div class="log-filter-grid">
+                            <label>Vessel / MMSI / IMO<input name="query" placeholder="Any vessel"></label>
+                            <label>Flag state<input name="flag" placeholder="e.g. GBR"></label>
+                            <label>Vessel type<input name="type" placeholder="e.g. Fishing"></label>
+                            <label>Gear type<input name="gear" placeholder="e.g. Trawlers"></label>
+                            <label>Source<select name="source"><option value="">All sources</option><option value="Vessel search">Vessel search</option><option value="Area event">Area events</option></select></label>
+                            <%# Leave either date open to include all dates on that side %>
+                            <div class="log-date-field"><label class="log-date-toggle"><input type="checkbox" id="log-from-mode" disabled> From date</label><select name="fromDate" id="log-from-date" aria-label="Earliest event date" disabled><option value="">All</option></select></div>
+                            <div class="log-date-field"><label class="log-date-toggle"><input type="checkbox" id="log-to-mode" disabled> To date</label><select name="toDate" id="log-to-date" aria-label="Latest event date" disabled><option value="">All</option></select></div>
+                            <label>Maximum rows<select name="limit"><option value="">All</option><option>25</option><option>50</option><option>100</option></select></label>
+                        </div>
+                        <div class="log-actions"><button type="submit" class="btn-primary">Apply filters</button><button type="reset" class="tab-btn">Reset filters</button></div>
+                    </form>
+                </details>
+                <p id="log-filter-error" role="alert"></p>
+                <p id="log-status" role="status">0 records collected.</p>
+                <%# Let the table scroll sideways on smaller screens %>
+                <div class="log-table-wrap">
+                <table class="vessel-table" id="activity-log-table">
                     <thead>
                         <tr>
                             <th>Vessel Name</th>
                             <th>MMSI</th>
                             <th>Flag</th>
                             <th>Gear Type</th>
+                            <th>Vessel Type</th>
+                            <th>Source</th>
                             <th>Event</th>
                             <th>Hours</th>
                             <th>Coordinates</th>
@@ -265,12 +302,15 @@
                     </thead>
                     <tbody id="vessel-tbody">
                         <tr>
-                            <td colspan="7" style="opacity: 0.6;">No data loaded yet.</td>
+                            <td colspan="9" style="opacity: 0.6;">No data loaded yet.</td>
                         </tr>
                     </tbody>
                 </table>
+                </div>
             </div>
         </div>
+
+        <%# Load the map library and dashboard scripts in order %>
 
         <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
         <script src="/scripts/main.js"></script>

@@ -14,5 +14,8 @@
     "node-cron": "^4.6.0",
     "nodemailer": "^10.5.0",
     "xlsx": "^0.18.5"
+  },
+  "allowScripts": {
+    "bcrypt@6.0.0": true
   }
 }

@@ -100,6 +100,72 @@ app.get('/api/vessels/search', async (req, res) => {
     }
 });
 
+// Look up the full available fishing history for matching vessels
+app.get('/api/vessels/events', async (req, res) => {
+    if (!req.session.loggedin) return res.status(401).json({ error: 'Please log in.' });
+    const { query } = req.query;
+    if (typeof query !== 'string' || !query.trim()) return res.status(400).json({ error: 'Enter a vessel name, IMO or MMSI.' });
+    const token = process.env.GFW_API_TOKEN || GFW_TOKEN;
+    if (!token) return res.status(500).json({ error: 'GFW API token is not configured.' });
+    const headers = { Authorization: `Bearer ${token}` };
+    // Follow every page instead of stopping at a fixed number of results
+    async function collectPages(request) {
+        const rows = [];
+        let offset = 0;
+        while (true) {
+            let response;
+            // Retry temporary rate limits without losing collected pages
+            for (let attempt = 0; attempt < 4; attempt++) {
+                response = await request(offset);
+                if (response.status !== 429 || attempt === 3) break;
+                const retry = Number(response.headers.get('Retry-After'));
+                await new Promise(resolve => setTimeout(resolve, Math.max(1000, Math.min(60000, retry * 1000 || 2000 * (attempt + 1)))));
+            }
+            if (!response.ok) throw Object.assign(new Error(`Global Fishing Watch request failed (${response.status}).`), { status: response.status });
+            const data = await response.json();
+            if (!Array.isArray(data.entries)) throw new Error('Unexpected API response.');
+            const batch = data.entries;
+            if (batch.length && rows.length && JSON.stringify(batch) === JSON.stringify(rows.slice(-batch.length))) throw new Error("API repeated a page.");
+            rows.push(...batch);
+            const next = Number(data.nextOffset);
+            const total = data.total == null ? NaN : Number(data.total);
+            if (Number.isFinite(total) && offset + batch.length >= total) break;
+            if (!batch.length) {
+                if (Number.isFinite(total) && offset < total) throw new Error('API stopped before returning all results.');
+                break;
+            }
+            if (next > offset) offset = next;
+            else if (Number.isFinite(total) && offset + batch.length < total) offset += batch.length;
+            else if (data.nextOffset == null && batch.length >= 100) offset += batch.length;
+            else break;
+        }
+        return rows;
+    }
+    try {
+        const entries = await collectPages(offset => {
+            const params = new URLSearchParams({ query: query.trim(), 'datasets[0]': VESSEL_DATASET, limit: '100', offset: String(offset) });
+            return fetch(`${API}/vessels/search?${params}`, { headers });
+        });
+        // Look up fishing events using the documented GET request and full historical date range
+        const ids = [...new Set(entries.flatMap(entry => [entry.selfReportedInfo].flat().filter(Boolean).map(info => info.id).filter(Boolean)))];
+        const events = new Map();
+        const endDate = new Date().toISOString().slice(0, 10);
+        for (let index = 0; index < ids.length; index += 20) {
+            const vessels = ids.slice(index, index + 20);
+            const batch = await collectPages(offset => {
+                const params = new URLSearchParams({ 'datasets[0]': FISHING_EVENTS_DATASET, 'start-date': '2012-01-01', 'end-date': endDate, limit: '100', offset: String(offset) });
+                vessels.forEach((id, i) => params.set(`vessels[${i}]`, id));
+                return fetch(`${API}/events?${params}`, { headers });
+            });
+            for (const event of batch) events.set(event.id || JSON.stringify([event.vessel?.id, event.start, event.end, event.position]), event);
+        }
+        res.json({ entries, vesselEvents: [...events.values()] });
+    } catch (error) {
+        console.error('Vessel events request failed:', error.message);
+        res.status(error.status || 502).json({ error: 'Could not load the full fishing history. Please try again.' });
+    }
+});
+
 //api route for 4wings area-filtered fishing effort
 app.post('/api/4wings/area', async (req, res) => {
     if (!req.session.loggedin) {
@@ -174,11 +240,20 @@ app.post('/api/4wings/area', async (req, res) => {
             return res.status(reportRes.status).json({ error: '4Wings area request failed.' });
         }
 
-        res.json({
-            ...data,
-            vesselEvents: eventsData.entries || []
-        });
-    } catch (err) {
+        // Look up gear details by vessel ID because events do not always include gear
+        const vesselEvents = eventsData.entries || [];
+        const ids = [...new Set(vesselEvents.map(event => event.vessel?.id).filter(Boolean))];
+        const vesselIdentities = [];
+        for (let i = 0; i < ids.length; i += 20) {
+            const params = new URLSearchParams({ 'datasets[0]': VESSEL_DATASET, limit: '100' });
+            ids.slice(i, i + 20).forEach((id, j) => params.set(`ids[${j}]`, id));
+            try {
+                const response = await fetch(`${API}/vessels?${params}`, { headers: { Authorization: `Bearer ${token}` } });
+                if (response.ok) vesselIdentities.push(...((await response.json()).entries || []));
+                else console.warn('Area vessel identity lookup failed:', response.status);
+            } catch (error) { console.warn('Area vessel identity lookup failed:', error.message); }
+        }
+        res.json({ ...data, vesselEvents, vesselIdentities });    } catch (err) {
         console.error('Could not reach GFW 4Wings API:', err);
         res.status(502).json({ error: 'Could not reach the 4Wings API.' });
     }
